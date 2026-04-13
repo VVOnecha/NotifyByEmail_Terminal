@@ -1,0 +1,261 @@
+#!/usr/bin/env zsh
+
+# notify — run a command and send an email when it finishes
+# Uses macOS Mail.app (AppleScript) — no SMTP credentials needed.
+# Usage: notify <command> [args...]
+#        notify --setup | --test | --install | --help
+
+set +e  # command failure is expected — we capture it, not abort
+
+readonly SCRIPT_PATH="${0:A}"  # must be captured at top level — $0 in a function is the function name
+readonly NOTIFY_VERSION="1.1.0"
+readonly CONFIG_DIR="$HOME/.config/notify"
+readonly CONFIG_FILE="$CONFIG_DIR/config"
+
+# --- Helpers ---
+
+_print_usage() {
+    cat <<'EOF'
+notify — get an email when your command finishes
+
+Usage:
+  notify <command> [args...]     Run command, email on completion
+  notify --setup                 Configure recipient email
+  notify --test                  Send a test email
+  notify --install               Symlink to /usr/local/bin/notify
+  notify --help                  Show this help
+  notify --version               Show version
+
+Examples:
+  notify python train.py --epochs 100
+  notify make build
+  notify zsh -c "cmd1 | cmd2"        # for piped commands
+
+Sends email via macOS Mail.app — no SMTP credentials needed.
+Just have Mail.app configured with your email account.
+EOF
+}
+
+_format_duration() {
+    local secs=$1
+    if (( secs < 60 )); then
+        echo "${secs}s"
+    elif (( secs < 3600 )); then
+        echo "$(( secs / 60 ))m $(( secs % 60 ))s"
+    else
+        local h=$(( secs / 3600 ))
+        local m=$(( (secs % 3600) / 60 ))
+        local s=$(( secs % 60 ))
+        echo "${h}h ${m}m ${s}s"
+    fi
+}
+
+_format_duration_short() {
+    local secs=$1
+    if (( secs < 60 )); then
+        echo "${secs}s"
+    elif (( secs < 3600 )); then
+        echo "$(( secs / 60 ))m $(( secs % 60 ))s"
+    else
+        echo "$(( secs / 3600 ))h $(( (secs % 3600) / 60 ))m"
+    fi
+}
+
+_load_config() {
+    NOTIFY_TO=""
+    NOTIFY_FROM=""
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        while IFS='=' read -r key val; do
+            [[ -z "$key" || "$key" == \#* ]] && continue
+            key="${key// /}"
+            val="${val// /}"
+            case "$key" in
+                NOTIFY_TO)   NOTIFY_TO="$val" ;;
+                NOTIFY_FROM) NOTIFY_FROM="$val" ;;
+            esac
+        done < "$CONFIG_FILE"
+    fi
+}
+
+_config_exists() {
+    [[ -n "$NOTIFY_TO" ]]
+}
+
+# --- Subcommands ---
+
+_do_setup() {
+    echo "Notify CLI Setup"
+    echo "================"
+    echo ""
+    echo "This tool sends email via macOS Mail.app (no SMTP credentials needed)."
+    echo "Make sure Mail.app is configured with your email account."
+    echo ""
+
+    # To email
+    printf "Your email address (recipient for notifications): "
+    read to_email
+    if [[ -z "$to_email" ]]; then
+        echo "Error: Email address is required." >&2
+        return 1
+    fi
+
+    # From email (the account to send from in Mail.app)
+    printf "Send from account (press Enter to use same) [$to_email]: "
+    read from_email
+    [[ -z "$from_email" ]] && from_email="$to_email"
+
+    # Save config
+    mkdir -p "$CONFIG_DIR"
+    cat > "$CONFIG_FILE" <<CONF
+NOTIFY_TO=$to_email
+NOTIFY_FROM=$from_email
+CONF
+    chmod 600 "$CONFIG_FILE"
+
+    echo ""
+    echo "Config saved to $CONFIG_FILE"
+    echo "Run 'notify --test' to verify your setup."
+}
+
+_do_test() {
+    _load_config
+    if ! _config_exists; then
+        echo "Error: Not configured. Run 'notify --setup' first." >&2
+        return 1
+    fi
+
+    echo "Sending test email to $NOTIFY_TO via Mail.app..."
+    local subject="[notify] Test email — configuration works!"
+    local body="This is a test email from the notify CLI tool.
+
+Timestamp: $(date '+%Y-%m-%d %H:%M:%S')
+Host: $(hostname)
+
+Your setup is working correctly."
+
+    _send_email "$subject" "$body"
+    local rc=$?
+    if [[ $rc -eq 0 ]]; then
+        echo "Test email sent successfully! Check your inbox."
+    else
+        echo "Failed to send test email. Make sure Mail.app is open and configured." >&2
+    fi
+    return $rc
+}
+
+_do_install() {
+    local target="/usr/local/bin/notify"
+
+    if [[ -e "$target" || -L "$target" ]]; then
+        printf "'$target' already exists. Overwrite? [y/N]: "
+        read answer
+        [[ "$answer" != [yY]* ]] && { echo "Aborted."; return 1; }
+    fi
+
+    echo "Creating symlink: $target -> $SCRIPT_PATH"
+    ln -sf "$SCRIPT_PATH" "$target" 2>/dev/null || sudo ln -sf "$SCRIPT_PATH" "$target"
+
+    if [[ $? -eq 0 ]]; then
+        echo "Installed! You can now use 'notify' from anywhere."
+    else
+        echo "Failed to create symlink. Try: sudo ln -sf \"$SCRIPT_PATH\" \"$target\"" >&2
+        return 1
+    fi
+}
+
+# --- Email Sender (via macOS Mail.app / AppleScript) ---
+
+_send_email() {
+    local subject="$1"
+    local body="$2"
+    local to_addr="$NOTIFY_TO"
+    local from_addr="${NOTIFY_FROM:-$NOTIFY_TO}"
+
+    # Escape double quotes for AppleScript strings
+    subject=${subject//\"/\\\"}
+    body=${body//\"/\\\"}
+
+    /usr/bin/osascript -e "
+tell application \"Mail\"
+    set newMessage to make new outgoing message with properties {subject:\"$subject\", content:\"$body\", visible:false}
+    tell newMessage
+        make new to recipient at end of to recipients with properties {address:\"$to_addr\"}
+        set sender to \"$from_addr\"
+    end tell
+    send newMessage
+end tell"
+}
+
+# --- Main: Run Command and Notify ---
+
+_run_and_notify() {
+    _load_config
+    if ! _config_exists; then
+        echo "notify: not configured. Run 'notify --setup' first." >&2
+        "$@"
+        return $?
+    fi
+
+    local cmd_display="$*"
+    local cmd_short="$cmd_display"
+    # Truncate long commands for subject line
+    (( ${#cmd_short} > 80 )) && cmd_short="${cmd_short:0:77}..."
+
+    local interrupted=false
+    local start_time=$(date '+%Y-%m-%d %H:%M:%S')
+    local start_secs=$SECONDS
+
+    # Trap signals to still notify on interrupt
+    trap 'interrupted=true' INT TERM
+
+    # Run the command — stdout/stderr pass through
+    "$@"
+    local exit_code=$?
+
+    # Restore default signal handling
+    trap - INT TERM
+
+    local end_time=$(date '+%Y-%m-%d %H:%M:%S')
+    local duration=$(( SECONDS - start_secs ))
+    local dur_fmt=$(_format_duration $duration)
+    local dur_short=$(_format_duration_short $duration)
+
+    # Determine status
+    local status_tag status_text
+    if $interrupted; then
+        status_tag="STOP"
+        status_text="INTERRUPTED (signal)"
+    elif [[ $exit_code -eq 0 ]]; then
+        status_tag="OK"
+        status_text="SUCCESS (exit code 0)"
+    else
+        status_tag="FAIL"
+        status_text="FAILED (exit code $exit_code)"
+    fi
+
+    local subject="[$status_tag] $cmd_short (completed in $dur_short)"
+    local body="Command:   $cmd_display
+Status:    $status_text
+Duration:  $dur_fmt
+Started:   $start_time
+Finished:  $end_time
+Host:      $(hostname)"
+
+    # Send email in background so we don't delay the exit
+    (_send_email "$subject" "$body" 2>/dev/null) &
+
+    return $exit_code
+}
+
+# --- Entry Point ---
+
+case "${1:-}" in
+    --setup)   _do_setup ;;
+    --test)    _do_test ;;
+    --install) _do_install ;;
+    --help|-h) _print_usage ;;
+    --version) echo "notify $NOTIFY_VERSION" ;;
+    "")        _print_usage ;;
+    *)         _run_and_notify "$@" ;;
+esac
